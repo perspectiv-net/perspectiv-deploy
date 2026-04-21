@@ -1,0 +1,141 @@
+# ── Perspectiv — production docker-compose ─────────────────────────────────
+#
+# Single-host deployment: Perspectiv + PostgreSQL (with TimescaleDB) +
+# Traefik reverse-proxy (automatic TLS via Let's Encrypt HTTP-01).
+#
+# Usage:
+#     cp .env.example .env      # edit values for your deployment
+#     docker compose up -d
+#     docker compose logs -f perspectiv
+#
+# Requirements on the host:
+#     * Docker Engine 24+ with compose plugin
+#     * A DNS A record pointing ${PERSPECTIV_HOSTNAME} at this box
+#     * Ports 80 and 443 reachable from the public internet (for Let's
+#       Encrypt HTTP-01 challenge; optional if you supply your own cert)
+
+name: perspectiv
+
+services:
+
+  # ── PostgreSQL + TimescaleDB ───────────────────────────────────────────
+  postgres:
+    image: timescale/timescaledb:2.17.2-pg16
+    container_name: perspectiv-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       ${POSTGRES_DB:-perspectiv}
+      POSTGRES_USER:     ${POSTGRES_USER:-perspectiv_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # TimescaleDB's auto-tune runs on first boot via the official image.
+      TS_TUNE_MEMORY:    ${TS_TUNE_MEMORY:-8GB}
+      TS_TUNE_NUM_CPUS:  ${TS_TUNE_NUM_CPUS:-4}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Backups land here so `scripts/backup.sh` can read them from the host.
+      - ./backups:/backups
+    # Exposing 5432 on loopback only lets you `psql -h 127.0.0.1` from the
+    # host for troubleshooting, but keeps it off any external interface.
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-perspectiv_user} -d ${POSTGRES_DB:-perspectiv}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - perspectiv-net
+
+  # ── Perspectiv application ─────────────────────────────────────────────
+  perspectiv:
+    image: ghcr.io/perspectiv-net/perspectiv:${PERSPECTIV_VERSION:-latest}
+    container_name: perspectiv-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Application settings picked up by core.start_all() and web.server.
+      PERSPECTIV_HOSTNAME: ${PERSPECTIV_HOSTNAME:?set PERSPECTIV_HOSTNAME in .env}
+      PERSPECTIV_PORT:     5000
+      # The app reads its DB config from db_config.json; we generate that
+      # file at container-start time from the env so customers only
+      # maintain one config surface (.env).
+      POSTGRES_HOST:       postgres
+      POSTGRES_PORT:       5432
+      POSTGRES_DB:         ${POSTGRES_DB:-perspectiv}
+      POSTGRES_USER:       ${POSTGRES_USER:-perspectiv_user}
+      POSTGRES_PASSWORD:   ${POSTGRES_PASSWORD}
+      # SNMP / syslog / netflow / trap listeners bind inside the
+      # container; they're exposed via docker-compose "ports" below.
+      TZ:                  ${TZ:-UTC}
+    volumes:
+      # Persist backup artefacts + web certs + any customer uploads.
+      - perspectiv-data:/app/data
+      - ./backups:/app/backups
+      # Mount a pre-rendered db_config.json — the entrypoint could also
+      # write it from env vars at boot; for now bind-mount is simplest.
+      - ./db_config.json:/app/db_config.json:ro
+    # Monitoring-plane ports (syslog/netflow/snmp-trap) are UDP. Expose
+    # only what the customer actually uses by overriding in their own
+    # docker-compose.override.yml.
+    ports:
+      # Syslog  (RFC 5424, UDP)
+      - "1514:1514/udp"
+      # NetFlow v5/v9/IPFIX
+      - "2055:2055/udp"
+      # SNMP traps
+      - "1162:1162/udp"
+    labels:
+      # ── Traefik routing ─────────────────────────────────────────────
+      - "traefik.enable=true"
+      - "traefik.docker.network=perspectiv-net"
+      # HTTPS router — catches ${PERSPECTIV_HOSTNAME} on :443
+      - "traefik.http.routers.perspectiv.rule=Host(`${PERSPECTIV_HOSTNAME}`)"
+      - "traefik.http.routers.perspectiv.entrypoints=websecure"
+      - "traefik.http.routers.perspectiv.tls=true"
+      - "traefik.http.routers.perspectiv.tls.certresolver=letsencrypt"
+      # Send traffic to the container's internal port 5000
+      - "traefik.http.services.perspectiv.loadbalancer.server.port=5000"
+      # Security headers middleware (defined in traefik/dynamic.yml)
+      - "traefik.http.routers.perspectiv.middlewares=secure-headers@file"
+    networks:
+      - perspectiv-net
+
+  # ── Traefik reverse-proxy + auto-TLS ───────────────────────────────────
+  traefik:
+    image: traefik:v3.2
+    container_name: perspectiv-traefik
+    restart: unless-stopped
+    command:
+      # Load the static config from a file mount (easier to reason about
+      # than a 15-line command list).
+      - "--configFile=/etc/traefik/traefik.yml"
+    environment:
+      LETSENCRYPT_EMAIL: ${LETSENCRYPT_EMAIL:?set LETSENCRYPT_EMAIL in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      # Let Traefik see Docker events so it can discover perspectiv's
+      # labels automatically as the container comes up.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Static + dynamic config, mounted read-only.
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      # ACME state (certs + private keys) — persisted so Let's Encrypt
+      # doesn't reissue on every restart (rate limits).
+      - traefik-acme:/letsencrypt
+    networks:
+      - perspectiv-net
+
+networks:
+  perspectiv-net:
+    driver: bridge
+
+volumes:
+  postgres-data:
+    # Named volume — `docker volume ls` shows it as perspectiv_postgres-data.
+    # To relocate to a specific host path, override in docker-compose.override.yml.
+  perspectiv-data:
+  traefik-acme:
